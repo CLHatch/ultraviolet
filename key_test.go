@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
@@ -935,6 +936,118 @@ func TestReadLongInput(t *testing.T) {
 	if !reflect.DeepEqual(expect, events) {
 		t.Errorf("unexpected messages, expected:\n    %+v\ngot:\n    %+v", expect, events)
 	}
+}
+
+func TestBracketedPasteSplitUTF8(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, char := range []string{"é", "至", "🌏"} {
+			for split := 1; split < len(char); split++ {
+				r, w := io.Pipe()
+				go func() {
+					defer w.Close()
+					io.WriteString(w, "\x1b[200~a"+char[:split])
+					time.Sleep(3 * DefaultEscTimeout)
+					io.WriteString(w, char[split:]+"b\x1b[201~")
+				}()
+
+				got := testReadInputs(t, r)
+				want := []Event{PasteStartEvent{}, PasteEvent{"a" + char + "b"}, PasteEndEvent{}}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%q split after byte %d: got %#v, want %#v", char, split, got, want)
+				}
+			}
+		}
+	})
+}
+
+// A reply such as a mode report, or a mouse event, can reach the reader in two
+// pieces with a pause longer than the escape timeout between them. It must come
+// out whole, not as an unknown event followed by the tail as typed keys.
+func TestReadInputSplitPrivateCSI(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, seq := range []string{"\x1b[?2026;0$y", "\x1b[?62;22c", "\x1b[<35;20;10M"} {
+			_, want := new(EventDecoder).Decode([]byte(seq))
+			for cut := len("\x1b[?"); cut < len(seq); cut++ {
+				r, w := io.Pipe()
+				go func() {
+					defer w.Close()
+					_, _ = io.WriteString(w, seq[:cut])
+					time.Sleep(3 * DefaultEscTimeout)
+					_, _ = io.WriteString(w, seq[cut:]+"a")
+				}()
+
+				got := testReadInputs(t, r)
+				if want := []Event{want, KeyPressEvent{Code: 'a', Text: "a"}}; !reflect.DeepEqual(got, want) {
+					t.Errorf("%q split after byte %d:\n got %#v\nwant %#v", seq, cut, got, want)
+				}
+			}
+		}
+	})
+}
+
+// A sequence that never completes is still reported when the input ends.
+func TestReadInputUnfinishedPrivateCSI(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		go func() {
+			defer w.Close()
+			_, _ = io.WriteString(w, "\x1b[?20")
+			time.Sleep(3 * DefaultEscTimeout)
+		}()
+
+		got := testReadInputs(t, r)
+		if want := []Event{UnknownEvent("\x1b[?20")}; !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, want %#v", got, want)
+		}
+	})
+}
+
+// A sequence that never completes takes in what is typed after it, so the wait
+// for its rest has to end, even while there is new input.
+func TestReadInputUnfinishedPrivateCSIDoesNotHoldKeys(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		go func() {
+			defer w.Close()
+			_, _ = io.WriteString(w, "\x1b[?20")
+			for range 20 {
+				time.Sleep(200 * time.Millisecond)
+				_, _ = io.WriteString(w, "1")
+			}
+		}()
+
+		keys := 0
+		for _, event := range testReadInputs(t, r) {
+			if _, ok := event.(KeyPressEvent); ok {
+				keys++
+			}
+		}
+		if keys < 14 {
+			t.Errorf("got %d of 20 keys, want all but those of the first second", keys)
+		}
+	})
+}
+
+// A reply that never completes does not use up the wait of the next one.
+func TestReadInputSplitPrivateCSIAfterUnfinished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const partial, rest = "\x1b[?20", "26;1$y"
+		r, w := io.Pipe()
+		go func() {
+			defer w.Close()
+			_, _ = io.WriteString(w, partial)
+			time.Sleep(3 * partialReplyTimeout)
+			_, _ = io.WriteString(w, partial)
+			time.Sleep(3 * DefaultEscTimeout)
+			_, _ = io.WriteString(w, rest)
+		}()
+
+		_, reply := new(EventDecoder).Decode([]byte(partial + rest))
+		got := testReadInputs(t, r)
+		if want := []Event{UnknownEvent(partial), reply}; !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, want %#v", got, want)
+		}
+	})
 }
 
 func TestReadInput(t *testing.T) {
@@ -2762,5 +2875,101 @@ func TestKeyStringMore(t *testing.T) {
 				t.Errorf("String() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// chunkedReader returns its chunks one Read at a time, the way a terminal's
+// input arrives in pieces that needn't line up with the sequences in it.
+type chunkedReader struct{ chunks [][]byte }
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	if len(r.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.chunks[0])
+	if n < len(r.chunks[0]) {
+		r.chunks[0] = r.chunks[0][n:]
+	} else {
+		r.chunks = r.chunks[1:]
+	}
+	return n, nil
+}
+
+// A read that ends between the ESC and the backslash of a sequence's ST
+// terminator leaves the sequence incomplete, not cancelled. It must come
+// out whole once the backslash arrives, rather than be dropped with the
+// backslash reported as a key. Large OSC replies, such as kitty's OSC 5522
+// clipboard data sent in thousands of 5 KiB packets, cross read boundaries
+// constantly, so this isn't rare in practice.
+func TestReadInputSplitTerminator(t *testing.T) {
+	for _, seq := range []string{
+		"\x1b]5522;type=read:status=DATA;QUJD\x1b\\",
+		"\x1b_hello\x1b\\",
+	} {
+		cut := len(seq) - 1 // the first read ends on the terminator's ESC
+		in := &chunkedReader{chunks: [][]byte{[]byte(seq[:cut]), []byte(seq[cut:] + "a")}}
+		events := testReadInputs(t, in)
+		var want []Event
+		switch seq[1] {
+		case ']':
+			want = []Event{UnknownOscEvent(seq), KeyPressEvent{Code: 'a', Text: "a"}}
+		case '_':
+			want = []Event{UnknownApcEvent(seq), KeyPressEvent{Code: 'a', Text: "a"}}
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Errorf("%q split before its final backslash:\n got %#v\nwant %#v", seq, events, want)
+		}
+	}
+}
+
+// A reply comes out whole wherever a read ends in it, if the rest follows at
+// once.
+func TestReadInputSplitReplies(t *testing.T) {
+	for _, seq := range []string{
+		"\x1bP>|XTerm(388)\x1b\\", "\x1bP1+r5463=38\x1b\\", "\x1bP!|00000000\x1b\\", "\x1b[4;1$y", "\x1b[?2026;0$y",
+	} {
+		want := testReadInputs(t, strings.NewReader(seq+"a"))
+		for cut := 1; cut < len(seq); cut++ {
+			in := &chunkedReader{chunks: [][]byte{[]byte(seq[:cut]), []byte(seq[cut:] + "a")}}
+			if got := testReadInputs(t, in); !reflect.DeepEqual(got, want) {
+				t.Errorf("%q split after byte %d:\n got %#v\nwant %#v", seq, cut, got, want)
+			}
+		}
+	}
+}
+
+// A DCS reply is not lost if the last byte of its terminator comes late.
+func TestReadInputLateTerminator(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		go func() {
+			defer w.Close()
+			_, _ = io.WriteString(w, "\x1bP>|kitty\x1b")
+			time.Sleep(3 * DefaultEscTimeout)
+			_, _ = io.WriteString(w, "\\")
+		}()
+
+		got := testReadInputs(t, r)
+		if want := (TerminalVersionEvent{"kitty"}); len(got) == 0 || got[0] != want {
+			t.Errorf("got %#v, want %#v first", got, want)
+		}
+	})
+}
+
+// An alt key that starts a string sequence, and the escape key after it, are
+// two key presses and not a sequence that is cut off.
+func TestReadInputAltKeyThenEscape(t *testing.T) {
+	esc := KeyPressEvent{Code: KeyEscape}
+	for in, want := range map[string][]Event{
+		"\x1b]\x1b":  {KeyPressEvent{Code: ']', Mod: ModAlt}, esc},
+		"\x1b]q\x1b": {KeyPressEvent{Code: ']', Mod: ModAlt}, KeyPressEvent{Code: 'q', Text: "q"}, esc},
+		"\x1b_\x1b":  {KeyPressEvent{Code: '_', Mod: ModAlt}, esc},
+		"\x1b^\x1b":  {KeyPressEvent{Code: '^', Mod: ModAlt}, esc},
+		"\x1bP\x1b":  {KeyPressEvent{Code: 'p', Mod: ModShift | ModAlt}, esc},
+		"\x1bX\x1b":  {KeyPressEvent{Code: 'x', Mod: ModShift | ModAlt}, esc},
+	} {
+		if got := testReadInputs(t, strings.NewReader(in)); !reflect.DeepEqual(got, want) {
+			t.Errorf("%q:\n got %#v\nwant %#v", in, got, want)
+		}
 	}
 }
